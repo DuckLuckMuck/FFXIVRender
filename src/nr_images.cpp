@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 
 namespace xivrender::nr {
 namespace {

@@ -1,5 +1,6 @@
 #include "xivrender/nr_pipeline.hpp"
 #include "xivrender/nr_engine.hpp"
+#include "xivrender/nr_recorder.hpp"
 #include "xivrender/dx11_dx12_bridge.hpp"
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -83,6 +84,8 @@ struct Pipeline::Impl {
     ComPtr<ID3D11Device> attached;
     std::filesystem::path root;
     interop::Bridge bridge;
+    Recorder recorder;
+    Recorder::Log crash_log = nullptr;
     Engine engine;
     Images images;
     PipelineStatus status;
@@ -289,6 +292,7 @@ struct Pipeline::Impl {
         reset_timestamps();
         if (!bridge.Shutdown(0, error))
             return false;
+        recorder.Stop(); // Every list that could write markers has retired.
         running = {};
         status.active_runtime.clear();
         status.width = status.height = status.passes = 0;
@@ -299,9 +303,21 @@ struct Pipeline::Impl {
         have_previous_jitter = false;
         return true;
     }
+    struct PhaseScope {
+        Recorder &recorder;
+        PhaseScope(Recorder &r, const char *name) : recorder(r) { recorder.EnterPhase(name); }
+        ~PhaseScope() { recorder.LeavePhase(); }
+    };
     bool publish(interop::Frame &frame, std::string &error) {
-        if (!bridge.Submit(frame, error))
+        recorder.End(frame.index);
+        bool submitted = false;
+        {
+            PhaseScope scope(recorder, "bridge.Submit");
+            submitted = bridge.Submit(frame, error);
+        }
+        if (!submitted)
             return fail(error);
+        recorder.Submitted(frame.index, frame.completion_value);
         if (engine.HasPendingSubmission()) {
             pending_completion = bridge.completion_fence();
             pending_completion_value = frame.completion_value;
@@ -331,6 +347,9 @@ Pipeline::~Pipeline() {
 void Pipeline::Attach(ID3D11Device *device, const std::filesystem::path &root) {
     impl_->attached = device;
     impl_->root = root;
+}
+void Pipeline::SetCrashLog(void (*log)(const std::string &)) {
+    impl_->crash_log = log;
 }
 void Pipeline::Retry() {
     auto &s = *impl_;
@@ -515,6 +534,17 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, double_buffer ? 2u : 3u, error,
                                  !double_buffer))
             return s.fail(error);
+        if (s.crash_log) {
+            std::string unavailable;
+            if (!s.recorder.Start(s.bridge.device12(), s.attached.Get(),
+                                  {s.bridge.input_fence(), s.bridge.completion_fence(), s.bridge.retire_fence()},
+                                  s.crash_log, unavailable))
+                s.crash_log("NR crash recorder unavailable: " + unavailable);
+            else
+                s.crash_log("NR crash recorder: armed (slots=" + std::to_string(s.bridge.slot_count()) +
+                            ", reuse_surfaces=" + std::to_string(s.bridge.reuses_surfaces() ? 1 : 0) +
+                            ", serialized_eval=1)");
+        }
         const auto runtime = s.root / L"XIVRender/runtime";
         auto nr_dll = runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll";
         {
@@ -567,8 +597,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     // Serialize NVSDK_NGX_D3D12_EvaluateFeature against previous D3D12 completion.
     // With 2-3 bridge slots, TryBegin only checks whether the reused slot retired,
     // which otherwise lets frame N+1 evaluate the same stateful nvngx_dlssnr.dll
-    // handle while frame N is still executing on queue12 (nvlddmkm 153 / 1100000f).
-    // Wait up to 200 ms per frame so <50 FPS / multi-pass / Keep Faces scenes do
+    // handle while frame N is still executing on queue12 (nvlddmkm 153).
+    // Use a 200 ms per-frame wait so <50 FPS / multi-pass / Keep Faces scenes do
     // not alternate NR-on and raw frames, while bounding hangs to kStallTeardownMs.
     constexpr unsigned kFrameWaitMs = 200;
     constexpr ULONGLONG kStallTeardownMs = 5000;
@@ -581,12 +611,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                 const auto now = GetTickCount64();
                 if (!s.d3d12_stall_since)
                     s.d3d12_stall_since = now;
+                const auto fences = s.bridge.fence_summary();
                 if (now - s.d3d12_stall_since >= kStallTeardownMs) {
                     s.d3d12_stall_since = 0;
-                    return s.memory_failure("NR D3D12 evaluation stalled: " + error);
+                    return s.memory_failure("NR D3D12 evaluation stalled (" + fences + "): " + error);
                 }
                 ++report.skipped;
-                report.message = "NR skipped frame while previous D3D12 evaluation finishes";
+                report.message = "NR pacing: previous NR evaluation still in flight (" + fences + ")";
                 return false;
             }
         }
@@ -602,12 +633,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
             const auto now = GetTickCount64();
             if (!s.d3d12_stall_since)
                 s.d3d12_stall_since = now;
+            const auto fences = s.bridge.fence_summary();
             if (now - s.d3d12_stall_since >= kStallTeardownMs) {
                 s.d3d12_stall_since = 0;
-                return s.memory_failure("NR waiting for command retirement: " + error);
+                return s.memory_failure("NR waiting for command retirement (" + fences + "): " + error);
             }
             ++report.skipped;
-            report.message = "NR skipped frame while D3D11 output retires";
+            report.message = "NR pacing: GPU command retirement busy (" + fences + ")";
             return false;
         }
     }
@@ -616,7 +648,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     s.d3d12_stall_since = 0;
     s.harvest_timestamp(frame->index, cfg.edit_cadence);
     if (s.engine.Status().phase == EnginePhase::Open) {
-        const bool created = s.engine.RecordCreate(frame->commands, error);
+        if (auto *trace = s.recorder.Begin(frame->index, frame->commands))
+            trace->step("model creation");
+        bool created = false;
+        {
+            Impl::PhaseScope scope(s.recorder, "RecordCreate");
+            created = s.engine.RecordCreate(frame->commands, error);
+        }
         const auto model_error = error;
         if (!s.engine.HasPendingSubmission()) {
             std::string ignored;
@@ -650,8 +688,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
             return false;
         }
     }
-    if (!s.images.Prepare(s.attached.Get(), f, target.width, target.height, frame->colour_in.uav11.Get(),
-                          frame->depth.uav11.Get(), frame->motion.uav11.Get(), error, &cfg)) {
+    bool prepared = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "images.Prepare");
+        prepared = s.images.Prepare(s.attached.Get(), f, target.width, target.height, frame->colour_in.uav11.Get(),
+                                    frame->depth.uav11.Get(), frame->motion.uav11.Get(), error, &cfg);
+    }
+    if (!prepared) {
         std::string ignored;
         s.bridge.Abandon(*frame, ignored);
         return s.fail(error);
@@ -660,7 +703,10 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     // is GPU ordered with the producer fence; never CPU-map shared surfaces.
     const float unwritten[4]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
                              std::numeric_limits<float>::quiet_NaN(), 0};
-    s.bridge.context11()->ClearUnorderedAccessViewFloat(frame->colour_out.uav11.Get(), unwritten);
+    {
+        Impl::PhaseScope scope(s.recorder, "ClearUAV");
+        s.bridge.context11()->ClearUnorderedAccessViewFloat(frame->colour_out.uav11.Get(), unwritten);
+    }
     const bool grid_changed = cfg.foveated != s.previous_settings.foveated ||
         (cfg.foveated && (cfg.central_fraction != s.previous_settings.central_fraction ||
                           cfg.work_fraction != s.previous_settings.work_fraction));
@@ -670,6 +716,9 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                        (s.frame_seen && input.frame_id != s.previous_frame + 1) ||
                        input.sr_feature != s.previous_sr || f.guide_width != s.previous_guide_width ||
                        f.guide_height != s.previous_guide_height;
+    auto *trace = s.recorder.Begin(frame->index, frame->commands);
+    if (trace)
+        trace->step("input transitions");
     transition(frame->commands, *frame, true);
     Evaluation evaluation{frame->colour_in.texture12.Get(),
                           frame->depth.texture12.Get(),
@@ -680,14 +729,21 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                           1.0f,
                           1.0f,
                           cfg.feedback};
+    evaluation.trace = trace;
     evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
     evaluation.bottleneck_interval = cfg.bottleneck_interval;
     evaluation.first_pass_reuse_only = cfg.first_pass_reuse_only;
     const bool record_ts = s.timestamp_heap && s.timestamp_readback && frame->index < s.slot_timed.size();
     if (record_ts)
         frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2);
-    const bool evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
+    bool evaluated = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "RecordEvaluate");
+        evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
+    }
     const auto model_error = error;
+    if (trace)
+        trace->step("timing and output transitions");
     if (record_ts && evaluated) {
         frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2 + 1);
         frame->commands->ResolveQueryData(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2, 2,
@@ -738,11 +794,20 @@ bool Pipeline::FinishAsync() {
     f.temporal_residual = use_post_sr_filter || use_edit_cache;
     f.history_weight = use_post_sr_filter ? cfg.residual_history : 0.0f;
     f.reset_residual = flight.reset || cfg != s.previous_settings;
-    const bool applied =
-        s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
-                           flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &cfg);
+    bool applied = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "images.Composite");
+        applied = s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
+                                     flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error,
+                                     &cfg);
+    }
     const auto composition_error = error;
-    if (!s.bridge.EndFrame(*flight.frame, error))
+    bool ended = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "bridge.EndFrame");
+        ended = s.bridge.EndFrame(*flight.frame, error);
+    }
+    if (!ended)
         return s.fail(error);
     if (!applied)
         return s.fail(composition_error);

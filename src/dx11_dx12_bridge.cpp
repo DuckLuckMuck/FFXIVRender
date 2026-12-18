@@ -164,6 +164,10 @@ struct Bridge::Impl {
             const auto remaining = std::min<ULONGLONG>(deadline - now, MAXDWORD - 1ull);
             const auto waited = WaitForSingleObject(event.value, static_cast<DWORD>(remaining));
             if (waited != WAIT_OBJECT_0) {
+                // Abandon the timed-out auto-reset event so a late completion
+                // cannot prematurely wake a subsequent wait on a higher fence value.
+                CloseHandle(event.value);
+                event.value = nullptr;
                 error = "Interop GPU retirement wait did not complete; ownership retained";
                 return false;
             }
@@ -225,6 +229,12 @@ bool Bridge::Initialize(ID3D11Device *native_device, unsigned width, unsigned he
     ComPtr<ID3D12DeviceFactory> factory;
     if (!private_d3d12::factory(factory, error))
         return false;
+    // Records which allocation a GPU page fault touched. This setting belongs to
+    // the private factory and does not change the game's or another addon's device.
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> removal_data;
+    if (SUCCEEDED(factory->GetConfigurationInterface(CLSID_D3D12DeviceRemovedExtendedData,
+                                                     IID_PPV_ARGS(&removal_data))))
+        removal_data->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     result = factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
     if (SUCCEEDED(result))
         result = factory->CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&next->device12));
@@ -264,6 +274,10 @@ bool Bridge::Initialize(ID3D11Device *native_device, unsigned width, unsigned he
                 !next->create_texture(slot.frame.depth, DXGI_FORMAT_R32_FLOAT, error) ||
                 !next->create_texture(slot.frame.motion, DXGI_FORMAT_R16G16_FLOAT, error))
                 return false;
+            slot.frame.colour_in.texture12->SetName(L"NR colour input");
+            slot.frame.colour_out.texture12->SetName(L"NR colour output");
+            slot.frame.depth.texture12->SetName(L"NR depth");
+            slot.frame.motion.texture12->SetName(L"NR motion");
         }
         result = next->device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                         IID_PPV_ARGS(&slot.allocator));
@@ -530,6 +544,12 @@ ID3D12CommandQueue *Bridge::queue12() const {
 ID3D12Fence *Bridge::completion_fence() const {
     return impl_ ? impl_->complete.fence12.Get() : nullptr;
 }
+ID3D12Fence *Bridge::input_fence() const {
+    return impl_ ? impl_->producer.fence12.Get() : nullptr;
+}
+ID3D12Fence *Bridge::retire_fence() const {
+    return impl_ ? impl_->retire.fence12.Get() : nullptr;
+}
 unsigned Bridge::width() const {
     return impl_ ? impl_->width : 0;
 }
@@ -541,5 +561,22 @@ unsigned Bridge::slot_count() const {
 }
 bool Bridge::reuses_surfaces() const {
     return impl_ && impl_->reuse_surfaces;
+}
+std::string Bridge::fence_summary() const {
+    if (!impl_)
+        return "uninitialized";
+    const auto &p = *impl_;
+    auto fmt = [](const char *name, const FencePair &pair) {
+        std::ostringstream out;
+        const auto done = pair.fence12 ? pair.fence12->GetCompletedValue() : 0;
+        out << name << '=';
+        if (done == std::numeric_limits<std::uint64_t>::max())
+            out << "REMOVED";
+        else
+            out << done;
+        out << '/' << pair.value;
+        return out.str();
+    };
+    return fmt("producer", p.producer) + ", " + fmt("complete", p.complete) + ", " + fmt("retire", p.retire);
 }
 } // namespace xivrender::interop
