@@ -154,6 +154,8 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
+    // Grow an inset borderless game window back to its monitor (see repair_borderless_window).
+    bool borderless_window_fix = true;
     // Last-resort VRAM guard (opt-in): caps mip 0 on newly loaded 2K/4K+ static
     // BCn textures ONLY when DXGI local VRAM usage exceeds 96% of budget.
     bool vram_emergency_mip_cap = false;
