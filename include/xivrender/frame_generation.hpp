@@ -28,7 +28,7 @@ struct Camera {
 struct Status {
     bool available = false, active = false, latency = false, native_dynamic = false;
     unsigned factor = 1, maximum = 1;
-    bool rate_measured = false;
+    bool rate_measured = false, vsync_pacing_conflict = false;
     double observed_ratio = 0, real_fps = 0, displayed_fps = 0;
     FrameGeneration provider = FrameGeneration::Off;
     std::uint64_t real_frames = 0, displayed = 0, skipped = 0, failures = 0;
@@ -73,6 +73,9 @@ void report_failure(const std::string &) noexcept;
 // destroy NGX state. Acquire before the D3D11 context lease.
 std::unique_lock<std::recursive_mutex> lock_native_source();
 bool retire_native_source(const void *, std::string &);
+// The game's main DLSS feature is gone. NGX rejects evaluations still queued for
+// it before they reach our hook, so their cameras would never be taken.
+void native_source_released();
 
 class Presenter {
   public:

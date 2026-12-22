@@ -2,6 +2,7 @@
 #include <imgui.h>
 #include <reshade.hpp>
 #include <MinHook.h>
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/app.hpp"
 #include "xivrender/render_status.hpp"
 #include "xivrender/process_modules.hpp"
@@ -240,7 +241,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.93; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.95; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -352,6 +353,8 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     if (a.main_chain != chain)
         return;
     fg::diagnostics::Scope phase("reshade.present_callback");
+    if (hdr::video::in_frame() && chain->get_device()->get_api() == reshade::api::device_api::d3d11)
+        hdr::before_overlay(reinterpret_cast<ID3D11Texture2D *>(chain->get_current_back_buffer().handle));
     gpu_telemetry::sample();
     ffxiv::finish_frame();
     // Redetection does not replace installed hooks while the renderer is live.
@@ -453,6 +456,10 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
     if (!game_effects(r)) return;
     hdr::end_effects();
+    // Effects that run at present time belong to the video's picture; ReShade's menu does not.
+    if (hdr::video::in_frame())
+        hdr::before_overlay(
+            reinterpret_cast<ID3D11Texture2D *>(r->get_device()->get_resource_from_view(v).handle));
     // When Lightwarden replaces REST ("Draw ReShade's effects before the game's UI"),
     // end_effects on the display UNORM target before full-screen UI draws IS the finished HUDless frame.
     // Guard with !hdr::ui_drawn_this_frame(desc.Width, desc.Height) so offscreen portrait draws
@@ -635,7 +642,65 @@ bool load_full_slot(unsigned slot, Settings &settings, std::string &error) {
 bool save_requested_settings(std::string &error) {
     return save_settings(app().config, settings_snapshot(), error);
 }
+void check_folder_permissions() {
+    const auto &root = app().root;
+    if (root.empty())
+        return;
+    const auto probe_dir = [](const std::filesystem::path &dir, DWORD &err) -> bool {
+        const auto probe = dir / (L"XIVRender_perm_probe_" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            return false;
+        }
+        const char byte = '1';
+        DWORD written = 0;
+        const bool ok = WriteFile(h, &byte, 1, &written, nullptr) && written == 1;
+        if (!ok)
+            err = GetLastError();
+        CloseHandle(h);
+        return ok;
+    };
+    DWORD err = 0;
+    std::string detail;
+    if (!probe_dir(root, err)) {
+        detail = "XIVRender cannot write to the game folder (Win32 error " + std::to_string(err) +
+                 "; common with Steam installs in Program Files). Settings, logs, and NR caches cannot be saved.";
+    } else {
+        std::error_code ec;
+        const auto ini = app().config;
+        if (std::filesystem::is_regular_file(ini, ec) && !ec) {
+            HANDLE h = CreateFileW(ini.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                err = GetLastError();
+                detail = "XIVRender.ini is read-only or not writable by your Windows account (Win32 error " +
+                         std::to_string(err) + "). Settings changes cannot be saved.";
+            } else {
+                CloseHandle(h);
+            }
+        }
+        if (detail.empty()) {
+            const auto subdir = root / L"XIVRender";
+            if (std::filesystem::is_directory(subdir, ec) && !ec && !probe_dir(subdir, err)) {
+                detail = "The XIVRender subfolder is not writable by your Windows account (Win32 error " +
+                         std::to_string(err) + "). NR caches and profiles cannot be saved.";
+            }
+        }
+    }
+    const bool writable = detail.empty();
+    modify_status([&](Status &s) {
+        s.folder_writable = writable;
+        s.folder_permission_error = detail;
+    });
+    if (!writable)
+        log_message("Warning: " + detail);
+}
 void request_rescan() {
+    check_folder_permissions();
     app().rescan = true;
 }
 // FFXIV can create its window with a caption, size the swapchain to that client area, then
@@ -727,7 +792,8 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.4.93: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.4.95: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
     else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -787,6 +853,14 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
             hdr::disable(error.c_str());
             log_message(error);
         }
+    }
+    if (app().native_allowed) {
+        wchar_t game_exe[32768]{};
+        const auto length = GetModuleFileNameW(nullptr, game_exe, DWORD(std::size(game_exe)));
+        std::string error;
+        if (length && length < std::size(game_exe) &&
+            !hdr::video::install(std::filesystem::path(game_exe).parent_path() / L"bink2w64.dll", error))
+            log_message(error);
     }
     reshade::register_event<reshade::addon_event::init_pipeline>(&on_pipeline);
     reshade::register_event<reshade::addon_event::init_command_list>(&on_command_list);

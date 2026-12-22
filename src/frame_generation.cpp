@@ -7,6 +7,7 @@
 #include "xivrender/hdr_composition.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/hdr_ui.hpp"
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_policy.hpp"
 #include "xivrender/fg_cohort.hpp"
@@ -239,7 +240,7 @@ struct Presenter::Impl final : Global::Sink {
         std::uint64_t done = 0;
         bool in_present = false;
     };
-    std::array<InputSet, 2> inputs;
+    std::array<InputSet, 3> inputs;
     unsigned pending_input = 0;
     ComPtr<ID3D11Texture2D> scene, before;
     ComPtr<ID3D11Texture2D> rest_scene, rest_before;
@@ -497,12 +498,15 @@ struct Presenter::Impl final : Global::Sink {
         cohort.invalidate();
         width = w;
         height = h;
-        return ensure_rest_diff(error) &&
-               shared(final, w, h, format, error) &&
-               (provider == FrameGeneration::Off || (shared(inputs[0].hudless, w, h, format, error) &&
-                                                     shared(inputs[1].hudless, w, h, format, error))) &&
-               (provider != FrameGeneration::XeFG || (shared(inputs[0].ui_color, w, h, format, error) &&
-                                                      shared(inputs[1].ui_color, w, h, format, error)));
+        if (!ensure_rest_diff(error) || !shared(final, w, h, format, error))
+            return false;
+        for (auto &set : inputs) {
+            if (provider != FrameGeneration::Off && !shared(set.hudless, w, h, format, error))
+                return false;
+            if (provider == FrameGeneration::XeFG && !shared(set.ui_color, w, h, format, error))
+                return false;
+        }
+        return true;
     }
     bool private_copy(ID3D11Texture2D *src, ComPtr<ID3D11Texture2D> &out, unsigned w, unsigned h, unsigned x,
                       unsigned y, std::string &error) {
@@ -590,8 +594,8 @@ struct Presenter::Impl final : Global::Sink {
             std::lock_guard lock(g.mutex);
             // Every queued world evaluation consumes one producer entry,
             // even if its images or camera are rejected.
-            native = g.cameras.take();
             simulation = g.simulation;
+            native = g.cameras.take(simulation);
             variable_resolution = !fixed_dlss_resolution(g.settings.dlss);
             ++g.status.captured_frames;
             g.status.input_status = "Native frame received";
@@ -827,8 +831,14 @@ struct Presenter::Impl final : Global::Sink {
         }
         values.output[0] = width;
         values.output[1] = height;
+        const bool hud_interp =
+            provider == FrameGeneration::DlssG ? settings.fg.dlssg_hud_interpolation
+          : provider == FrameGeneration::XeFG  ? settings.fg.xefg_hud_interpolation
+          : provider == FrameGeneration::FsrFG ? settings.fg.fsr_hud_interpolation
+                                               : false;
+        const bool need_hudless = !hud_interp || provider == FrameGeneration::XeFG;
         if (external_hdr) {
-            if (valid) {
+            if (valid && need_hudless) {
                 const bool isolated = have_rest;
                 auto src = isolated ? view(rest_scene.Get()) : a;
                 if (src) {
@@ -837,14 +847,14 @@ struct Presenter::Impl final : Global::Sink {
                 }
             }
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
-            if (valid && have_rest &&
+            if (valid && need_hudless && have_rest &&
                 (provider == FrameGeneration::XeFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::FsrFG))
                 xe_final_sdr = a;
             colour_ready = true;
             return true;
         }
         settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
-        if (valid) {
+        if (valid && need_hudless) {
             const bool isolated = have_rest;
             if (isolated && settings.hdr.enabled && !retirement_unknown && (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
                 // Colour-difference HUD detection treats mismatched scene
@@ -882,7 +892,7 @@ struct Presenter::Impl final : Global::Sink {
         }
         if (!settings.hdr.enabled)
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
-        if (valid && have_rest &&
+        if (valid && need_hudless && have_rest &&
             (provider == FrameGeneration::XeFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::FsrFG))
             xe_final_sdr = a;
         colour_ready = true;
@@ -990,6 +1000,11 @@ struct Presenter::Impl final : Global::Sink {
         packet.ui_coverage = nullptr;
         packet.ui_color = nullptr;
         ComPtr<ID3D11ShaderResourceView> xefg_rest, xefg_mask;
+        // A pre-rendered video covers the 3D world, but motion and depth still come
+        // from that hidden world. Treat the whole picture as UI so it isn't warped.
+        const bool video = hdr::active() && hdr::video::in_frame();
+        if (video)
+            packet.hud_interpolation = false;
         const bool run_ui_isolation = enabled && (!packet.hud_interpolation || provider == FrameGeneration::XeFG);
         if (run_ui_isolation && colour_ready && valid && !retirement_unknown &&
             (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
@@ -999,7 +1014,7 @@ struct Presenter::Impl final : Global::Sink {
             // Exact native UI coverage proves which pixels are pure world:
             // match those only, retaining clean reconstruction under any UI.
             auto rest = xe_final_sdr ? view(rest_scene.Get()) : nullptr;
-            auto mask = hdr::ui::Mask(device11.Get(), width, height);
+            auto mask = video ? hdr::ui::Covered(device11.Get()) : hdr::ui::Mask(device11.Get(), width, height);
             if (rest && rest_diff.uav) {
                 // Verify on the GPU that REST/Lightwarden pre-UI and final SDR
                 // agree on pure-world samples. A global post-UI shader/grading shift
@@ -1247,7 +1262,9 @@ struct Presenter::Impl final : Global::Sink {
         const bool vrr_windowed = SUCCEEDED(swapchain->GetDesc(&actual_chain)) &&
             (actual_chain.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
             SUCCEEDED(swapchain->GetFullscreenState(&exclusive, nullptr)) && !exclusive;
+        const bool vsync_conflict = enabled && interval > 0 && vrr_windowed && !cfg.vrr_presentation;
         if(cfg.vrr_presentation&&vrr_windowed)interval=0;
+        update([&](Status &s) { s.vsync_pacing_conflict = vsync_conflict; });
         const auto forwarded_flags = presentation_flags(provider, interval, flags, vrr_windowed);
         const auto completed_at_entry = consumer->GetCompletedValue();
         const bool copy_ready_at_entry =
@@ -1405,6 +1422,9 @@ void configure(const Settings &s, const std::filesystem::path &root, bool startu
             g.startup = s.fg;
             g.output = presentation_requested(s.fg);
         }
+        // Evaluations no longer take cameras while output is off.
+        if (!g.output)
+            g.cameras.abandon();
         frame = g.simulation;
     }
     // Detail: factor[7:0], target FPS[23:8], enabled[32], dynamic[33],
@@ -1605,8 +1625,14 @@ void capture(const nr::FrameInput &f) {
     auto &g = global();
     std::lock_guard lock(g.engine_mutex);
     note_timing(TimingPhase::CaptureLock, elapsed_ms(started));
-    if (g.sink)
+    if (g.sink) {
         g.sink->capture_frame(f);
+    } else {
+        // No presenter (startup or provider change): the producer still queued
+        // a camera for this evaluation, so take it anyway.
+        std::lock_guard data(g.mutex);
+        (void)g.cameras.take(g.simulation);
+    }
 }
 void before_effects(ID3D11Texture2D *t) {
     d3d11_work::Guard context_owner;
@@ -1630,6 +1656,18 @@ bool retire_native_source(const void *source, std::string &error) {
     auto &g = global();
     std::lock_guard engine(g.engine_mutex);
     return !g.sink || g.sink->retire_source(source, error);
+}
+void native_source_released() {
+    auto &g = global();
+    std::size_t dropped = 0;
+    std::uint64_t frame = 0;
+    {
+        std::lock_guard lock(g.mutex);
+        dropped = g.cameras.abandon();
+        frame = g.simulation;
+    }
+    if (dropped)
+        diagnostics::event("camera.abandoned", frame, double(dropped));
 }
 namespace {
 bool query_local_budget(IDXGIAdapter3 *adapter, std::uint64_t &free_bytes) {
